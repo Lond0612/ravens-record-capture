@@ -235,10 +235,11 @@ impl Capture {
     /// 録画中に OBS などが終わっても、その録画（試合）が終わるまではウィンドウキャプチャのまま（試合の途中で方式を変えない。
     /// OBS が落ちたときは、ゲームキャプチャに戻すと、つながらずに黒くなることがあるため）
     fn desired_mode(&self) -> &'static str {
-        if crate::obs_detect::obs_running() {
+        // 録画中のウィンドウキャプチャは変えないので、プロセスの一覧を取る前に決める
+        if self.mode == "window" && self.recording.is_some() {
             return "window";
         }
-        if self.mode == "window" && self.recording.is_some() {
+        if crate::obs_detect::obs_running() {
             return "window";
         }
         match self.hook_failed_at {

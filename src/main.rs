@@ -14,7 +14,7 @@ use libobs_bootstrapper::{ObsBootstrapper, ObsBootstrapperOptions, ObsBootstrapp
 use protocol::{Command, Event, emit};
 use std::io::BufRead;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// ゲームのウィンドウを探し直す間隔
 const POLL: Duration = Duration::from_secs(2);
@@ -71,6 +71,8 @@ fn main() {
         .build()
         .expect("tokio");
     let mut capture: Option<capture::Capture> = None;
+    // sync_mode を最後に走らせた時刻（命令が続けて来ても、プロセスの一覧を取り直すのは POLL ごとに 1 回まで。None なら次で必ず走らせる）
+    let mut last_sync: Option<Instant> = None;
 
     loop {
         let line = match rx.recv_timeout(POLL) {
@@ -163,7 +165,10 @@ fn main() {
             }
         }
 
-        sync_mode(&mut capture);
+        if last_sync.is_none_or(|t| t.elapsed() >= POLL) {
+            sync_mode(&mut capture);
+            last_sync = Some(Instant::now());
+        }
 
         // ゲームのウィンドウが出ていれば、取り込みを始める
         if let Some(c) = capture.as_mut()
