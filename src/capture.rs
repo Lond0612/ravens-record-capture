@@ -2,7 +2,8 @@
 //!
 //! OBS の呼び出しは、すべて main のスレッドから行う（このモジュールの値は別のスレッドに渡さない）。
 //! ゲームキャプチャは、ゲームのウィンドウが出てから作る（それまでは WaitingForGame）。
-//! 録画の出力は 1 つを使い回す（録画のたびに保存先だけ変える）。止めると、ファイルを書き終えるまで待つ。
+//! 録画の出力とエンコーダは録画のたびに新しく作り、停止後に破棄する（NVENC 再利用時の終了クラッシュを避けるため）。
+//! 停止にはタイムアウトを設け、出力が終了しない場合は異常状態として呼び出し側にプロセス再起動を委ねる。
 //! OBS などが動いている間は、ゲームキャプチャの代わりにウィンドウキャプチャ（WGC）で録る（obs_detect.rs）。
 //! 録画の途中でも、取り込みの方式だけを差し替える（録画は続く）。
 
@@ -34,6 +35,9 @@ use std::time::{Duration, Instant};
 const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 /// つながらずにウィンドウキャプチャにしたあと、録画していないときに、ゲームキャプチャを試し直すまでの秒数
 const HOOK_RETRY: Duration = Duration::from_secs(120);
+/// 録画の停止（Hybrid MP4 の書き出し完了とエンコーダ解放）を待つ上限
+/// （通常は数ミリ秒。NVENC が終了時にクラッシュして停止通知が返らなくなってもゾンビ化させないため）
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 use crate::protocol::StartSettings;
 
@@ -41,7 +45,12 @@ pub struct Capture {
     settings: StartSettings,
     ctx: ObsContext,
     scene: ObsSceneRef,
-    output: ObsOutputRef,
+    /// 現在の録画に紐づく出力（録画開始ごとに新しく作り、停止後に破棄する）
+    output: Option<ObsOutputRef>,
+    /// 録画出力名の通し番号（前回の出力名と衝突しないように）
+    output_serial: u32,
+    /// libobs / NVENC が異常停止などで復旧不能な状態になったか（true ならプロセスを終了して再起動させる）
+    unhealthy: bool,
     /// ゲームキャプチャを作って取り込みを始めたか
     started: bool,
     /// いまの取り込み（"game" のときに、方式を差し替えるため）
@@ -62,7 +71,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// OBS を起動し、録画の出力を用意する（取り込みはまだ始めない）
+    /// OBS を起動し、エンコーダが利用可能か検証する（取り込み・録画はまだ始めない）
     pub fn new(settings: StartSettings) -> Result<Self> {
         let video = ObsVideoInfoBuilder::new()
             .base_width(settings.width)
@@ -90,40 +99,18 @@ impl Capture {
 
         std::fs::create_dir_all(&settings.dir)
             .with_context(|| format!("保存先を作れませんでした: {}", settings.dir))?;
-        let placeholder = Path::new(&settings.dir).join("rrcap_recording.mp4");
-        let builder = ctx
-            .simple_output_builder(
-                "rrcap_recording",
-                ObsPath::new(&placeholder.display().to_string()),
-            )
-            .video_bitrate(settings.bitrate_kbps)
-            .audio_bitrate(160);
-        let builder = match settings.codec.as_str() {
-            "h264" => {
-                builder.require_hardware_encoder(HardwareCodec::H264, HardwarePreset::Balanced)
-            }
-            "hevc" => {
-                builder.require_hardware_encoder(HardwareCodec::HEVC, HardwarePreset::Balanced)
-            }
-            "av1" => builder.require_hardware_encoder(HardwareCodec::AV1, HardwarePreset::Balanced),
-            "x264" => builder.x264_encoder(X264Preset::VeryFast),
-            other => bail!("知らない圧縮の方式です: {other}"),
-        };
-        let output = builder
-            .build()
-            .context("録画を用意できませんでした（GPU の圧縮が使えない可能性）")?;
-        // キーフレームを 1 秒ごとに打つ（試合のあとで前の部分を切り落とすとき、狙った場面の 1 秒以内から始められるように。trim.rs）
-        if let Some(encoder) = output.attached_video_encoder()? {
-            let mut data = ctx.data()?;
-            data.set_int("keyint_sec", 1)?;
-            encoder.update_settings(data)?;
-        }
+        // 起動時点でエンコーダが構築できるか 1 回だけ確認し、すぐ破棄する（実際の録画ごとに新しく作る）
+        let placeholder = Path::new(&settings.dir).join("rrcap_probe.mp4");
+        let probe = build_output(&mut ctx, &settings, "rrcap_probe", &placeholder)?;
+        drop(probe);
         let scene = ctx.scene("rrcap_scene", Some(0))?;
         Ok(Self {
             settings,
             ctx,
             scene,
-            output,
+            output: None,
+            output_serial: 0,
+            unhealthy: false,
             started: false,
             item: None,
             mode: "",
@@ -161,11 +148,23 @@ impl Capture {
                 "monitor".to_string()
             }
             "game" => {
-                let Some(window) = find_window(&self.settings.exe)? else {
+                let Some(window) = find_window(&self.settings.exe, None)? else {
                     return Ok(None);
                 };
                 let mode = self.desired_mode();
                 self.add_game_source(mode, &window)?;
+                window
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| self.settings.exe.clone())
+            }
+            "window" => {
+                let Some(window) =
+                    find_window(&self.settings.exe, self.settings.window_title.as_deref())?
+                else {
+                    return Ok(None);
+                };
+                self.add_game_source("window", &window)?;
                 window
                     .title
                     .clone()
@@ -182,11 +181,16 @@ impl Capture {
         self.serial += 1;
         let item: Arc<dyn SceneItemTrait> = if mode == "window" {
             // ゲームに何も入れない取り込み（OBS のゲームキャプチャと同時に使える）。最小化している間は映らない
+            let priority = if self.settings.window_title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                ObsWindowPriority::Title
+            } else {
+                ObsWindowPriority::Executable
+            };
             let builder = self
                 .ctx
                 .source_builder::<WindowCaptureSourceBuilder, _>(format!("rrcap_window_{}", self.serial))?
                 .set_window(window)
-                .set_priority(ObsWindowPriority::Executable)
+                .set_priority(priority)
                 .set_capture_method(ObsWindowCaptureMethod::MethodWgc)
                 .set_cursor(false)
                 .set_client_area(true);
@@ -274,7 +278,7 @@ impl Capture {
         if mode == self.mode {
             return Ok(None);
         }
-        let Some(window) = find_window(&self.settings.exe)? else {
+        let Some(window) = find_window(&self.settings.exe, None)? else {
             return Ok(None); // ゲームのウィンドウが無い（閉じた）: いまのままにする
         };
         // 先に今の取り込みを外す（ゲームキャプチャを外すと、ゲームの部品が OBS に映像を渡せるようになる）
@@ -297,14 +301,29 @@ impl Capture {
         if self.recording.is_some() {
             self.cancel()?;
         }
+        // 前回の出力が残っていれば確実に解放してから新しく作る
+        self.output = None;
+
         let path = PathBuf::from(path);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut data = self.ctx.data()?;
-        data.set_string("path", path.display().to_string())?;
-        self.output.update_settings(data)?;
-        self.output.start().context("録画を始められませんでした")?;
+        self.output_serial = self.output_serial.wrapping_add(1);
+        let output_name = format!("rrcap_recording_{}", self.output_serial);
+        let output = build_output(&mut self.ctx, &self.settings, &output_name, &path)?;
+        if let Err(err) = output.start() {
+            let err_text = format!("{err:#}");
+            let still_active = output.is_active().unwrap_or(false);
+            if still_active || is_already_active_error(&err_text) {
+                self.unhealthy = true;
+                std::mem::forget(output);
+                eprintln!(
+                    "[rrcap] 録画出力が異常状態（active={still_active}）のため、プロセスを終了して再起動させます: {err_text}"
+                );
+            }
+            return Err(err).context("録画を始められませんでした");
+        }
+        self.output = Some(output);
         self.recording = Some(path);
         Ok(())
     }
@@ -315,23 +334,76 @@ impl Capture {
             .recording
             .take()
             .ok_or_else(|| anyhow!("録画していません"))?;
-        self.output.stop().context("録画を止められませんでした")?;
-        Ok(path.display().to_string())
+        let output = self
+            .output
+            .take()
+            .ok_or_else(|| anyhow!("録画の出力がありません"))?;
+        let stop_res = output.stop_with_timeout(STOP_TIMEOUT);
+        let still_active = output.is_active().unwrap_or(true);
+        if stop_res.is_ok() && !still_active {
+            // 正常停止: エンコーダを含めて解放し、次の録画は新しい出力で始める
+            drop(output);
+            return Ok(path.display().to_string());
+        }
+
+        // NVENC 終了時クラッシュ等で libobs の停止完了が返らず、output が active のまま残ったケース
+        self.unhealthy = true;
+        eprintln!(
+            "[rrcap] 録画の停止が完了しませんでした (res={stop_res:?}, active={still_active})。ゾンビ化を防ぐためプロセスを終了します"
+        );
+        // active なまま drop すると obs_output_release 内で固まる恐れがあるため、即時 exit に任せる
+        std::mem::forget(output);
+
+        // Hybrid MP4 はエンコーダ解放より前にファイナライズ完了している場合があるため、書き出し済みファイルを救済する
+        if is_non_empty_file(&path) {
+            eprintln!(
+                "[rrcap] 書き出し済みの録画ファイルを救済します: {}",
+                path.display()
+            );
+            return Ok(path.display().to_string());
+        }
+        match stop_res {
+            Err(e) => Err(e).context("録画を止められませんでした"),
+            Ok(()) => bail!("録画出力が停止状態になりませんでした"),
+        }
     }
 
     /// 録画を止めて、ファイルを消す
     pub fn cancel(&mut self) -> Result<()> {
         let Some(path) = self.recording.take() else {
+            self.output = None;
             return Ok(());
         };
-        let stopped = self.output.stop();
-        let _ = std::fs::remove_file(&path); // 書きかけのファイル。消せなくても、次の録画は始められる
-        stopped.context("録画を止められませんでした")?;
-        Ok(())
+        let Some(output) = self.output.take() else {
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
+        };
+        let stop_res = output.stop_with_timeout(STOP_TIMEOUT);
+        let still_active = output.is_active().unwrap_or(true);
+        if stop_res.is_ok() && !still_active {
+            drop(output);
+            let _ = std::fs::remove_file(&path); // 書きかけのファイル。消せなくても、次の録画は始められる
+            return Ok(());
+        }
+
+        self.unhealthy = true;
+        eprintln!(
+            "[rrcap] 録画のキャンセル停止が完了しませんでした (res={stop_res:?}, active={still_active})。プロセスを終了します"
+        );
+        std::mem::forget(output);
+        let _ = std::fs::remove_file(&path);
+        match stop_res {
+            Err(e) => Err(e).context("録画を止められませんでした"),
+            Ok(()) => bail!("録画出力が停止状態になりませんでした"),
+        }
     }
 
     pub fn is_recording(&self) -> bool {
         self.recording.is_some()
+    }
+
+    pub fn is_unhealthy(&self) -> bool {
+        self.unhealthy
     }
 
     pub fn encoder_name(&self) -> String {
@@ -344,15 +416,67 @@ impl Capture {
     }
 }
 
-/// 実行ファイル名が exe のウィンドウ（最小化しているものも含む）
-fn find_window(exe: &str) -> Result<Option<libobs_window_helper::WindowInfo>> {
+/// 1 回の録画（または起動時の検証）に使う出力とエンコーダを新しく構築する
+fn build_output(
+    ctx: &mut ObsContext,
+    settings: &StartSettings,
+    name: &str,
+    path: &Path,
+) -> Result<ObsOutputRef> {
+    let builder = ctx
+        .simple_output_builder(name, ObsPath::new(&path.display().to_string()))
+        .video_bitrate(settings.bitrate_kbps)
+        .audio_bitrate(160);
+    let builder = match settings.codec.as_str() {
+        "h264" => builder.require_hardware_encoder(HardwareCodec::H264, HardwarePreset::Balanced),
+        "hevc" => builder.require_hardware_encoder(HardwareCodec::HEVC, HardwarePreset::Balanced),
+        "av1" => builder.require_hardware_encoder(HardwareCodec::AV1, HardwarePreset::Balanced),
+        "x264" => builder.x264_encoder(X264Preset::VeryFast),
+        other => bail!("知らない圧縮の方式です: {other}"),
+    };
+    let output = builder
+        .build()
+        .context("録画を用意できませんでした（GPU の圧縮が使えない可能性）")?;
+    // キーフレームを 1 秒ごとに打つ（試合のあとで前の部分を切り落とすとき、狙った場面の 1 秒以内から始められるように。trim.rs）
+    if let Some(encoder) = output.attached_video_encoder()? {
+        let mut data = ctx.data()?;
+        data.set_int("keyint_sec", 1)?;
+        encoder.update_settings(data)?;
+    }
+    Ok(output)
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn is_already_active_error(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("already active")
+}
+
+/// 実行ファイル名が exe（かつ title_filter 指定時はタイトル部分一致）のウィンドウ（最小化しているものも含む）
+fn find_window(exe: &str, title_filter: Option<&str>) -> Result<Option<libobs_window_helper::WindowInfo>> {
     let windows = get_all_windows(WindowSearchMode::IncludeMinimized)
         .map_err(|e| anyhow!("ウィンドウの一覧を取れませんでした: {e:?}"))?;
+    let needle = title_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase());
     Ok(windows.into_iter().find(|w| {
-        Path::new(&w.full_exe)
+        let exe_ok = Path::new(&w.full_exe)
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(exe))
+            .is_some_and(|n| n.eq_ignore_ascii_case(exe));
+        if !exe_ok {
+            return false;
+        }
+        match &needle {
+            Some(t) => w
+                .title
+                .as_deref()
+                .is_some_and(|wt| wt.to_lowercase().contains(t)),
+            None => true,
+        }
     }))
 }
 
@@ -403,5 +527,35 @@ struct StderrLogger;
 impl ObsLogger for StderrLogger {
     fn log(&mut self, level: ObsLogLevel, msg: String) {
         eprintln!("[obs {level:?}] {msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn already_active_error_matches_case_insensitively() {
+        assert!(is_already_active_error("OBS Error: Output is already active."));
+        assert!(is_already_active_error("OUTPUT ALREADY ACTIVE"));
+        assert!(!is_already_active_error("OBS Error: Failed to start output"));
+    }
+
+    #[test]
+    fn non_empty_file_detects_missing_empty_and_written() {
+        let dir = std::env::temp_dir().join(format!("rrcap_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let missing = dir.join("missing.mp4");
+        let empty = dir.join("empty.mp4");
+        let valid = dir.join("valid.mp4");
+
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&valid, b"ftypmp42").unwrap();
+
+        assert!(!is_non_empty_file(&missing));
+        assert!(!is_non_empty_file(&empty));
+        assert!(is_non_empty_file(&valid));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

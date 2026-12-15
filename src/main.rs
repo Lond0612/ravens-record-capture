@@ -12,7 +12,7 @@ mod trim;
 
 use libobs_bootstrapper::{ObsBootstrapper, ObsBootstrapperOptions, ObsBootstrapperResult};
 use protocol::{Command, Event, emit};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,14 @@ fn error(command: &str, e: impl std::fmt::Display) {
         command: command.into(),
         message: format!("{e:#}"),
     });
+}
+
+fn exit_if_unhealthy(capture: &Option<capture::Capture>) {
+    if capture.as_ref().is_some_and(|c| c.is_unhealthy()) {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(2);
+    }
 }
 
 fn main() {
@@ -131,20 +139,26 @@ fn main() {
                         Err(e) => error("start", e),
                     }
                 }
-                Command::Record { path } => match capture.as_mut() {
-                    Some(c) => match c.record(&path) {
-                        Ok(()) => emit(&Event::Recording { path }),
-                        Err(e) => error("record", e),
-                    },
-                    None => error("record", "まだ始めていません"),
-                },
-                Command::RecordStop => match capture.as_mut() {
-                    Some(c) => match c.finish() {
-                        Ok(path) => emit(&Event::Recorded { path }),
-                        Err(e) => error("record_stop", e),
-                    },
-                    None => error("record_stop", "まだ始めていません"),
-                },
+                Command::Record { path } => {
+                    match capture.as_mut() {
+                        Some(c) => match c.record(&path) {
+                            Ok(()) => emit(&Event::Recording { path }),
+                            Err(e) => error("record", e),
+                        },
+                        None => error("record", "まだ始めていません"),
+                    }
+                    exit_if_unhealthy(&capture);
+                }
+                Command::RecordStop => {
+                    match capture.as_mut() {
+                        Some(c) => match c.finish() {
+                            Ok(path) => emit(&Event::Recorded { path }),
+                            Err(e) => error("record_stop", e),
+                        },
+                        None => error("record_stop", "まだ始めていません"),
+                    }
+                    exit_if_unhealthy(&capture);
+                }
                 Command::RecordCancel => {
                     if let Some(c) = capture.as_mut()
                         && let Err(e) = c.cancel()
@@ -152,14 +166,19 @@ fn main() {
                         error("record_cancel", e);
                     }
                     emit(&Event::RecordCancelled);
+                    exit_if_unhealthy(&capture);
                 }
                 Command::Stop => {
-                    if let Some(c) = capture.take()
-                        && let Err(e) = c.stop()
+                    if let Some(c) = capture.as_mut()
+                        && let Err(e) = c.cancel()
                     {
                         error("stop", e);
                     }
                     emit(&Event::Stopped);
+                    exit_if_unhealthy(&capture);
+                    if let Some(c) = capture.take() {
+                        let _ = c.stop();
+                    }
                 }
                 Command::Quit => break,
             }
@@ -189,6 +208,10 @@ fn main() {
         }
     }
 
+    if let Some(c) = capture.as_mut() {
+        let _ = c.cancel();
+    }
+    exit_if_unhealthy(&capture);
     if let Some(c) = capture.take() {
         let _ = c.stop();
     }
