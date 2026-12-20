@@ -16,7 +16,7 @@
 | `{"cmd":"record_cancel"}` | 録画を止めて、ファイルを消す |
 | `{"cmd":"stop"}` / `{"cmd":"quit"}` | 止める / 終了する |
 
-`start` の設定（すべて省略できます）: `exe`（既定 `armoredcore6.exe`）・`source`（`game` / `monitor`）・`dir`・`width`・`height`・`fps`・`bitrate_kbps`・`codec`（`h264` / `hevc` / `av1` は GPU の圧縮、`x264` は CPU）・`audio`（ゲームの音）
+`start` の設定（すべて省略できます）: `exe`（既定 `armoredcore6.exe`）・`window_title`（ウィンドウのタイトルの一部。指定すると、実行ファイル名に加えてタイトルでも絞る）・`source`（`game` = ゲームキャプチャ / `window` = ウィンドウキャプチャ / `monitor` = 画面全体、動作確認用）・`dir`・`width`・`height`・`fps`・`bitrate_kbps`・`codec`（`h264` / `hevc` / `av1` は GPU の圧縮、`x264` は CPU）・`audio`（ゲームの音）
 
 ## イベント（標準出力）
 
@@ -24,7 +24,9 @@
 
 ## ビルド
 
-Windows・Rust（MSVC）で `cargo build`。
+Windows・Rust（MSVC）で `cargo build --release`（できあがり: `target\release\rrcap.exe`）。
+
+C のソースを含む依存があるので、C のコンパイラ（`cl.exe`）も使います。Visual Studio を複数入れていて、リンカーや `cl.exe` が意図しない版になるときは、`CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER`（`link.exe`）・`CC`（`cl.exe`）・`LIB`・`INCLUDE` で、同じ版の Build Tools と Windows SDK を指定してください（Build Tools 2022 の MSVC 14.44 と Windows SDK 10.0.26100 で確認しています）。
 
 ## 前の部分を切り落とす
 
