@@ -34,7 +34,9 @@ pub enum Command {
 pub struct StartSettings {
     /// 取り込むゲームの実行ファイル名
     pub exe: String,
-    /// 取り込みの方式: "game"（ゲームキャプチャ）/ "monitor"（画面全体。動作確認用）
+    /// 指定ウィンドウ監視（ベータ）用のウィンドウタイトル部分一致（None なら実行ファイル名のみ）
+    pub window_title: Option<String>,
+    /// 取り込みの方式: "game"（ゲームキャプチャ）/ "window"（指定ウィンドウの WGC キャプチャ）/ "monitor"（画面全体。動作確認用）
     pub source: String,
     /// 保存先フォルダ
     pub dir: String,
@@ -54,6 +56,7 @@ impl Default for StartSettings {
     fn default() -> Self {
         Self {
             exe: "armoredcore6.exe".into(),
+            window_title: None,
             source: "game".into(),
             dir: ".".into(),
             width: 1920,
